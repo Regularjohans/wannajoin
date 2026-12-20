@@ -1,6 +1,6 @@
 import { escapeHtml, formatFriendlyDate, localDateISO } from '../constants.js';
+import { isCurrentActivity, activityStart } from '../activity-order.js';
 import { store } from '../store.js';
-import { openModerationModal } from './moderation-modal.js';
 
 const exploreState = {
   search: '',
@@ -49,21 +49,22 @@ export async function renderExplore(container, ctx) {
   ]);
 
   const upcoming = activities
-    .filter((a) => a.status !== 'completed' && a.status !== 'ended_early')
-    .sort((a, b) => {
-      const dc = (a.activity_date || '').localeCompare(b.activity_date || '');
-      if (dc !== 0) return dc;
-      return formatTimeShort(a.start_time).localeCompare(formatTimeShort(b.start_time));
-    });
+    .filter(a => isCurrentActivity(a))
+    .sort((a, b) => activityStart(a) - activityStart(b));
 
   container.innerHTML = `
+    <div>
+      <h1 class="section-heading">Activities</h1>
+      <p class="section-sub">Find a plan and join in.</p>
+    </div>
+    <button type="button" id="create-activity" class="btn btn-primary btn-full">+ Create activity</button>
     <div class="search-bar-wrap">
-      <label for="explore-search-input" class="hidden">Search activities</label>
+      <label for="explore-search-input" class="sr-only">Search activities</label>
       <input
         id="explore-search-input"
         class="input search-input"
         type="search"
-        placeholder="Search walk, coffee, Oslo, guitar..."
+        placeholder="Search activities or places"
         value="${escapeHtml(exploreState.search)}"
         autocomplete="off"
       />
@@ -77,6 +78,8 @@ export async function renderExplore(container, ctx) {
 
     <div id="explore-results" class="stack-md"></div>
   `;
+
+  container.querySelector('#create-activity').onclick = () => ctx.navigate('post');
 
   const searchInput = container.querySelector('#explore-search-input');
   const clearBtn = container.querySelector('#explore-search-clear');
@@ -105,6 +108,7 @@ export async function renderExplore(container, ctx) {
         <button
           type="button"
           class="day-pill ${exploreState.selectedDate === 'ALL' ? 'is-active' : ''}"
+          aria-pressed="${exploreState.selectedDate === 'ALL'}"
           data-day="ALL"
         >
           <span>All Days</span>
@@ -116,6 +120,7 @@ export async function renderExplore(container, ctx) {
           <button
             type="button"
             class="day-pill ${exploreState.selectedDate === d.dateStr ? 'is-active' : ''}"
+            aria-pressed="${exploreState.selectedDate === d.dateStr}"
             data-day="${d.dateStr}"
           >
             <span>${escapeHtml(d.label)}</span>
@@ -146,7 +151,7 @@ export async function renderExplore(container, ctx) {
     resultsEl.querySelectorAll('[data-open-activity]').forEach((card) => {
       card.addEventListener('click', () => {
         const act = upcoming.find((x) => x.id === card.getAttribute('data-open-activity'));
-        if (act) openDetailSheet(act, user, container, ctx);
+        if (act) ctx.navigate('comments', { activityId: act.id, from: 'explore' });
       });
     });
 
@@ -228,7 +233,7 @@ function renderBookingCard(a) {
               .join('')}
           </div>
           <span class="hint" style="font-weight:600;color:${joined ? 'var(--primary)' : full ? 'var(--danger)' : 'var(--text-muted)'};">
-            ${joined ? 'Joined' : `${a.participant_count}/${a.max_people} joined`}
+            ${joined ? 'Joined' : full ? 'Full' : `${a.max_people - a.participant_count} spot${a.max_people - a.participant_count === 1 ? '' : 's'} left`}
           </span>
         </div>
       </div>
@@ -255,7 +260,7 @@ function renderSmartEmptyState(totalSearchMatches) {
             ? `<button type="button" id="btn-post-prefill" class="btn btn-primary btn-full">
                 + Post "${escapeHtml(q)}"
               </button>`
-            : ''
+            : `<button type="button" id="btn-post-prefill" class="btn btn-primary btn-full">Create activity</button>`
         }
         ${
           hasOtherDays
@@ -267,138 +272,4 @@ function renderSmartEmptyState(totalSearchMatches) {
       </div>
     </div>
   `;
-}
-
-function openDetailSheet(a, user, container, ctx) {
-  const joined = Boolean(a.my_participation);
-  const full = a.participant_count >= a.max_people;
-  const spotsLeft = Math.max(0, a.max_people - a.participant_count);
-  const isOwner = user && a.creator_id === user.id;
-  const cats = getActivityCategories(a);
-
-  const locationDetail = a.is_phone_call
-    ? 'Phone Call · Works across any city (no GPS needed)'
-    : `${escapeHtml(a.meeting_spot || 'Meeting spot')} · ${escapeHtml(a.city)}`;
-
-  ctx.showModal(`
-    <div class="stack-md">
-      <div class="row-between">
-        <span class="hint" style="font-weight:700;color:var(--primary);">
-          ${escapeHtml(formatFriendlyDate(a.activity_date))} · ${escapeHtml(formatTimeShort(a.start_time))}–${escapeHtml(formatTimeShort(a.end_time))}
-        </span>
-        <button type="button" class="btn-link" id="detail-close">Close</button>
-      </div>
-
-      <h3 class="modal-title" style="margin:0;">${escapeHtml(a.title)}</h3>
-
-      <div class="row-wrap" style="gap:6px;">
-        ${cats
-          .map(
-            (c) => `<span class="pill ${c === 'Phone Call' ? 'pill-peach' : ''}">${escapeHtml(c)}</span>`
-          )
-          .join('')}
-      </div>
-
-      <div class="card-soft stack-sm" style="font-size:0.88rem;">
-        <div><strong>Where:</strong> ${locationDetail}</div>
-        <div><strong>Host:</strong> ${escapeHtml(a.host_name)} · ${a.host_completed_count} completed</div>
-        <div><strong>Spots:</strong> ${a.participant_count}/${a.max_people} joined (${spotsLeft} left)</div>
-      </div>
-
-      <div class="stack-sm">
-        ${
-          joined
-            ? `
-          <button type="button" class="btn btn-primary btn-full" id="detail-open-active">
-            Open Meetup
-          </button>
-          <button type="button" class="btn btn-outline btn-full" id="detail-leave-btn">
-            Leave Activity
-          </button>`
-            : full
-              ? `<button type="button" class="btn btn-outline btn-full" disabled>Activity Full</button>`
-              : `<button type="button" class="btn btn-primary btn-full" id="detail-join-btn">
-                  Wanna Join!
-                </button>`
-        }
-      </div>
-
-      ${
-        !isOwner
-          ? `<div style="text-align:center;">
-              <button type="button" class="btn-link" id="detail-mod-btn">Report / Block</button>
-            </div>`
-          : ''
-      }
-    </div>
-  `);
-
-  document.getElementById('detail-close').onclick = () => ctx.closeModal();
-
-  const joinBtn = document.getElementById('detail-join-btn');
-  if (joinBtn) {
-    joinBtn.onclick = async () => {
-      if (!store.isDemoMode() && !(await store.getSessionUser())) {
-        ctx.closeModal();
-        ctx.showToast('Sign in with your email to join this activity.');
-        ctx.requireAuth('explore');
-        return;
-      }
-      joinBtn.disabled = true;
-      try {
-        await store.joinActivity(a.id);
-        ctx.closeModal();
-        ctx.showToast('You joined! Open Meetups when you meet.');
-        renderExplore(container, ctx);
-      } catch (err) {
-        ctx.showToast(err.message || 'Could not join activity.', true);
-        joinBtn.disabled = false;
-      }
-    };
-  }
-
-  const openActiveBtn = document.getElementById('detail-open-active');
-  if (openActiveBtn) {
-    openActiveBtn.onclick = () => {
-      ctx.closeModal();
-      ctx.navigate('active');
-    };
-  }
-
-  const leaveBtn = document.getElementById('detail-leave-btn');
-  if (leaveBtn) {
-    leaveBtn.onclick = async () => {
-      leaveBtn.disabled = true;
-      try {
-        await store.leaveActivity(a.id);
-        ctx.closeModal();
-        ctx.showToast('Left activity.');
-        renderExplore(container, ctx);
-      } catch (err) {
-        ctx.showToast(err.message || 'Could not leave activity.', true);
-        leaveBtn.disabled = false;
-      }
-    };
-  }
-
-  const modBtn = document.getElementById('detail-mod-btn');
-  if (modBtn) {
-    modBtn.onclick = async () => {
-      if (!store.isDemoMode() && !(await store.getSessionUser())) {
-        ctx.closeModal();
-        ctx.showToast('Sign in with your email to report or block.');
-        ctx.requireAuth('explore');
-        return;
-      }
-      ctx.closeModal();
-      openModerationModal(ctx, {
-        targetType: 'activity',
-        targetId: a.id,
-        targetLabel: 'activity',
-        authorId: a.creator_id,
-        authorName: a.host_name,
-        onDone: () => renderExplore(container, ctx),
-      });
-    };
-  }
 }

@@ -1,24 +1,28 @@
-import { SAFETY_FLAG_REASONS, escapeHtml, formatDuration, formatFriendlyDate } from '../constants.js';
+import { SAFETY_FLAG_REASONS, escapeHtml, formatFriendlyDate } from '../constants.js';
 import { requestLiveGPS, getDemoGPS } from '../safety.js';
+import { partitionMeetups } from '../activity-order.js';
 import { store } from '../store.js';
 import { openModerationModal } from './moderation-modal.js';
 
 let refreshTimer = null;
-let timer = null;
+let activeGeneration = 0;
 let rendering = false;
 let busy = false;
 const dismissed = new Set();
 const errors = new Map();
 
 export function cleanupActiveResources() {
+  activeGeneration++;
   clearInterval(refreshTimer);
-  clearInterval(timer);
-  refreshTimer = timer = null;
+  refreshTimer = null;
 }
 
 export async function renderActive(container, ctx) {
   cleanupActiveResources();
+  const generation = activeGeneration;
+  const currentRender = () => generation === activeGeneration;
   const user = await store.getSessionUser();
+  if (!currentRender()) return;
   if (!store.isDemoMode() && !user) {
     container.innerHTML = `<h1 class="section-heading">Meetups</h1>
       <div class="card stack-md"><p>Sign in to manage your meetups.</p>
@@ -27,19 +31,35 @@ export async function renderActive(container, ctx) {
     return;
   }
   const [activities, moments] = await Promise.all([store.listActivities(), store.listPublicMoments()]);
-  const joined = activities.filter(a => a.my_participation && !['left', 'walked_away'].includes(a.my_participation.status));
-  const current = joined.filter(a => ['open', 'active'].includes(a.status));
-  const pendingShare = joined.filter(a => a.status === 'completed' && a.my_participation.met_confirmed_at &&
-    !moments.some(m => m.activity_id === a.id) && !dismissed.has(a.id));
-  container.innerHTML = `<h1 class="section-heading">Meetups</h1>
-    <p class="section-sub">Confirm when you meet. Leave whenever you want.</p>
-    ${current.length ? current.map(a => meetupCard(a, user.id)).join('') : '<div class="card empty-state">No upcoming meetups. Explore an activity to join.</div>'}
-    ${pendingShare.map(shareCard).join('')}`;
+  if (!currentRender()) return;
+  const { upcoming, history } = partitionMeetups(activities);
+  const current = [...upcoming, ...history].filter(a => ['open', 'active'].includes(a.status) &&
+    !['left', 'walked_away'].includes(a.my_participation.status));
+  const canShare = a => a.status === 'completed' && a.my_participation.met_confirmed_at &&
+    !moments.some(m => m.activity_id === a.id) && !dismissed.has(a.id);
+  container.innerHTML = `<div><h1 class="section-heading">Meetups</h1>
+    <p class="section-sub">Your next plans and the people you’ve met.</p></div>
+    <div id="meetup-notices" class="stack-sm"></div>
+    <section class="stack-md" id="upcoming-meetups" aria-labelledby="upcoming-heading">
+      <h2 class="sub-heading" id="upcoming-heading">Upcoming · ${upcoming.length}</h2>
+      ${upcoming.length ? upcoming.map(a => meetupCard(a, user.id)).join('') : `<div class="card empty-state stack-md"><p class="compact-copy">No upcoming plans yet.</p><button class="btn btn-primary" id="meetups-explore">Find an activity</button></div>`}
+    </section>
+    <section class="stack-md" id="meetup-history" aria-labelledby="history-heading">
+      <h2 class="sub-heading" id="history-heading">History · ${history.length}</h2>
+      ${history.length ? history.map(a => historyCard(a, user.id, canShare(a))).join('') : '<p class="hint compact-copy">Your past meetups will appear here.</p>'}
+    </section>`;
+  const exploreBtn = container.querySelector('#meetups-explore');
+  if (exploreBtn) exploreBtn.onclick = () => ctx.navigate('explore');
+
+  container.querySelectorAll('[data-comments]').forEach(button => {
+    button.onclick = () => ctx.navigate('comments', { activityId: button.dataset.comments, from: 'active' });
+  });
+  ctx.refreshNotifications?.();
 
   const perform = (selector, fn) => container.querySelectorAll(selector).forEach(button => {
     button.onclick = async () => {
       busy = true; button.disabled = true;
-      try { await fn(button); await renderActive(container, ctx); }
+      try { await fn(button); if (currentRender()) await renderActive(container, ctx); }
       catch (err) { ctx.showToast(err.message || 'Please try again.', true); button.disabled = false; }
       finally { busy = false; }
     };
@@ -84,7 +104,7 @@ export async function renderActive(container, ctx) {
       document.getElementById('end-confirm').onclick = async () => {
         busy = true;
         const confirm = document.getElementById('end-confirm'); confirm.disabled = true;
-        try { await store.walkAwayActivity(button.dataset.end); ctx.closeModal(); await renderActive(container, ctx); }
+        try { await store.walkAwayActivity(button.dataset.end); ctx.closeModal(); if (currentRender()) await renderActive(container, ctx); }
         catch (err) { ctx.showToast(err.message, true); confirm.disabled = false; }
         finally { busy = false; }
       };
@@ -107,7 +127,7 @@ export async function renderActive(container, ctx) {
         const form = e.target, submit = form.querySelector('button[type="submit"]'); submit.disabled = true;
         try {
           await store.flagSafetyIssue(activity.id, { reason: form.reason.value, details: form.details.value, endSession: form.end_session.checked });
-          ctx.closeModal(); ctx.showToast('Report sent for review.'); await renderActive(container, ctx);
+          ctx.closeModal(); ctx.showToast('Report sent for review.'); if (currentRender()) await renderActive(container, ctx);
         } catch (err) { ctx.showToast(err.message, true); submit.disabled = false; }
         finally { busy = false; }
       };
@@ -132,59 +152,86 @@ export async function renderActive(container, ctx) {
       const button = form.querySelector('button[type="submit"]'); button.disabled = true;
       try {
         await store.createPublicMoment(form.dataset.shareForm, { reflection: form.reflection.value });
-        ctx.showToast('Story saved. Everyone in it must approve before it is public.'); ctx.navigate('feed');
+        ctx.showToast('Post saved. Everyone in it must approve before it is public.'); ctx.navigate('feed');
       } catch (err) { ctx.showToast(err.message, true); button.disabled = false; }
       finally { busy = false; }
     };
   });
-  timer = setInterval(() => container.querySelectorAll('[data-session-timer]').forEach(el => {
-    el.textContent = formatDuration(Math.max(0, Math.floor((Date.now() - Number(el.dataset.sessionTimer)) / 1000)));
-  }), 1000);
   if (current.length) refreshTimer = setInterval(async () => {
     if (rendering || busy || document.getElementById('modal-backdrop') ||
-      container.querySelector('form') || document.hidden || !container.querySelector('[data-refresh]')) return;
+      container.querySelector('details[open]') ||
+      Array.from(container.querySelectorAll('[data-share-form] textarea')).some(input => input.value.trim()) ||
+      document.hidden || !container.querySelector('[data-refresh]')) return;
     rendering = true;
     try { await renderActive(container, ctx); } catch { /* Manual refresh remains available. */ }
     finally { rendering = false; }
   }, 10000);
 }
 
-function meetupCard(a, uid) {
+function meetupCard(a, uid, past = false) {
   const mine = a.my_participation;
   const confirmed = Boolean(mine.met_confirmed_at);
   const others = (a.participants || []).filter(p => p.user_id !== uid && !['left', 'walked_away'].includes(p.status));
-  return `<section class="card stack-md">
-    <div class="row-between"><span class="pill">${a.status === 'active' ? 'Meetup active' : 'Upcoming meetup'}</span>
-    <button class="btn btn-outline btn-sm" data-refresh="${escapeHtml(a.id)}">Refresh</button></div>
-    <h2 class="activity-title">${escapeHtml(a.title)}</h2>
-    <p class="hint">${escapeHtml(formatFriendlyDate(a.activity_date))} · ${a.is_phone_call ? 'Phone call · Any city' : escapeHtml(a.city)}</p>
-    <div class="stack-sm">${others.map(p => `<div class="row-between"><span>${escapeHtml(p.display_name)} · ${p.met_confirmed_at ? 'Confirmed' : p.checked_in_at ? 'Tapped confirmation' : 'Waiting'}</span>
-      <button class="btn-link" data-block="${escapeHtml(p.user_id)}" data-activity="${escapeHtml(a.id)}">Report / Block</button></div>`).join('') || '<p class="hint">Waiting for someone to join.</p>'}</div>
-    ${confirmed ? `<p class="hint">${a.is_phone_call ? 'Call confirmed together.' : 'You both confirmed, with nearby check-in locations.'}</p>` : `
-      <p class="hint">${a.is_phone_call ? 'Both people confirm when the call starts. No location is needed.' :
-      'Tap when you are together. We send your current location once to check that you are within 200 metres of another participant. Exact coordinates stay private and are deleted within 15 minutes. No continuous tracking.'}</p>
-      <p class="hint">${mine.checked_in_at ? (a.is_phone_call ? 'Waiting for the other person to confirm. Both should tap within 10 minutes.' : 'Waiting for a nearby participant to confirm. Both should tap within 10 minutes; try again if the check expires.') : ''}</p>
-      <button class="btn btn-primary btn-full" data-confirm="${escapeHtml(a.id)}">${a.is_phone_call ? "We're on the call" : "We've met"}</button>
+  const status = confirmed ? 'Together' : mine.checked_in_at ? 'Waiting for confirmation' : others.length ? 'Ready to meet' : 'Waiting for someone to join';
+  const place = a.is_phone_call ? 'Phone call · Join from anywhere' : [a.meeting_spot, a.city].filter(Boolean).join(' · ');
+  const next = past ? 'The scheduled time has passed. You can still finish or leave this meetup.' : confirmed ? 'Enjoy your time together. Tap complete when you’re done.' : !others.length ? 'Your activity is in Activities. Check back here for anyone who joins.' : mine.checked_in_at ? 'Your check-in is saved. The other person needs to confirm within 10 minutes.' : a.is_phone_call ? 'When your call starts, both tap below to confirm.' : 'When you’re together, both tap “We’ve met” to confirm.';
+  return `<section class="card stack-md" data-meetup="${escapeHtml(a.id)}">
+    <span class="pill">${status}</span>
+    <div class="stack-sm">
+      <h2 class="activity-title">${escapeHtml(a.title)}</h2>
+      <p class="meetup-place"><strong>${escapeHtml(formatFriendlyDate(a.activity_date))} · ${escapeHtml(String(a.start_time || '').slice(0,5))}–${escapeHtml(String(a.end_time || '').slice(0,5))}</strong></p>
+      <p class="meetup-place">${escapeHtml(place)}</p>
+      ${others.length ? `<p class="meetup-people">With ${others.map(p => escapeHtml(p.display_name || 'a participant')).join(', ')}</p>` : ''}
+    </div>
+    <button type="button" class="btn btn-outline btn-full" data-comments="${escapeHtml(a.id)}">Comments <span class="comment-unread hidden" data-comment-count="${escapeHtml(a.id)}"></span></button>
+    <p class="meetup-next">${next}</p>
+    ${!confirmed && others.length ? `
+      ${!a.is_phone_call ? '<p class="hint compact-copy">Confirming uses your current location once to check that you’re nearby. It stays private.</p>' : ''}
+      <button class="btn ${mine.checked_in_at ? 'btn-outline' : 'btn-primary'} btn-full" data-confirm="${escapeHtml(a.id)}">${mine.checked_in_at ? 'Check in again' : a.is_phone_call ? "We're on the call" : "We've met"}</button>
       ${errors.has(a.id) ? `<p class="card-danger">${escapeHtml(errors.get(a.id))}</p>` : ''}
-      ${store.isDemoMode() && !a.is_phone_call ? `<button class="btn btn-outline btn-sm" data-demo-confirm="${escapeHtml(a.id)}">Simulate My Location (Demo)</button>` : ''}`}
-    ${store.isDemoMode() && !confirmed ? `<button class="btn btn-outline btn-sm" data-demo-partner="${escapeHtml(a.id)}">Simulate Partner Confirmation (Demo)</button>` : ''}
-    ${a.status === 'active' ? `<div class="hint">Elapsed: <span data-session-timer="${new Date(a.started_at).getTime()}">${formatDuration(Math.max(0, Math.floor((Date.now()-new Date(a.started_at).getTime())/1000)))}</span></div>
-      ${confirmed ? `<button class="btn btn-primary" data-complete="${escapeHtml(a.id)}">Complete Meetup</button>` : ''}` : ''}
-    <div class="row-wrap"><button class="btn btn-danger-outline btn-sm" data-report="${escapeHtml(a.id)}">Report Safety Issue</button>
-      <button class="btn btn-outline btn-sm" data-end="${escapeHtml(a.id)}">End Meetup</button>
-      ${a.status === 'open' ? `<button class="btn btn-outline btn-sm" data-leave="${escapeHtml(a.id)}">Leave</button>` : ''}</div>
-    <p class="hint">Check-in confirms an app interaction, not identity or personal safety.</p>
+      ${store.isDemoMode() && !a.is_phone_call ? `<button class="btn btn-outline btn-sm" data-demo-confirm="${escapeHtml(a.id)}">Simulate My Location (Demo)</button>` : ''}` : ''}
+    ${store.isDemoMode() && !confirmed && others.length ? `<button class="btn btn-outline btn-sm" data-demo-partner="${escapeHtml(a.id)}">Simulate Partner Confirmation (Demo)</button>` : ''}
+    ${a.status === 'active' && confirmed ? `<button class="btn btn-primary btn-full" data-complete="${escapeHtml(a.id)}">Complete meetup</button>` : ''}
+    <details class="disclosure">
+      <summary>Meetup details &amp; safety</summary>
+      <div class="stack-sm disclosure-body">
+        ${others.map(p => `<div class="row-between"><span class="hint">${escapeHtml(p.display_name)} · ${p.met_confirmed_at ? 'Confirmed' : p.checked_in_at ? 'Checked in' : 'Not checked in'}</span><button class="btn-link" data-block="${escapeHtml(p.user_id)}" data-activity="${escapeHtml(a.id)}">Report / Block</button></div>`).join('')}
+        <p class="hint compact-copy">${a.is_phone_call ? 'Phone calls do not use location.' : 'Both people confirm within 10 minutes and 200 metres of each other. Exact coordinates are deleted within 15 minutes. No continuous tracking.'} Check-in does not verify identity or personal safety.</p>
+        <button class="btn btn-outline btn-sm" data-refresh="${escapeHtml(a.id)}">Refresh meetup</button>
+      </div>
+    </details>
+    <div class="row-between">
+      ${a.status === 'open' ? `<button class="btn-link" data-leave="${escapeHtml(a.id)}">Leave activity</button>` : `<button class="btn-link" data-end="${escapeHtml(a.id)}">End meetup early</button>`}
+      <button class="btn-link" data-report="${escapeHtml(a.id)}">Report a problem</button>
+    </div>
   </section>`;
 }
 
+function historyCard(a, uid, canShare) {
+  const left = ['left', 'walked_away'].includes(a.my_participation.status);
+  const manageable = ['open', 'active'].includes(a.status) && !left;
+  const label = a.status === 'completed' ? 'Completed' : a.status === 'ended_early' ? 'Ended early' : left ? 'Left' : 'Past';
+  const place = a.is_phone_call ? 'Phone call' : [a.meeting_spot, a.city].filter(Boolean).join(' · ');
+  return `<article class="card stack-sm history-entry" data-history-meetup="${escapeHtml(a.id)}">
+    <span class="pill pill-neutral">${label}</span>
+    <h3 class="activity-title">${escapeHtml(a.title)}</h3>
+    <p class="hint compact-copy">${escapeHtml(formatFriendlyDate(a.activity_date))} · ${escapeHtml(String(a.start_time || '').slice(0,5))}–${escapeHtml(String(a.end_time || '').slice(0,5))}</p>
+    <p class="hint compact-copy">${escapeHtml(place)}</p>
+    <button type="button" class="btn-link" data-comments="${escapeHtml(a.id)}">Comments <span class="comment-unread hidden" data-comment-count="${escapeHtml(a.id)}"></span></button>
+    ${canShare ? shareCard(a) : ''}
+    ${manageable ? `<details class="disclosure"><summary>Manage this past meetup</summary><div class="disclosure-body">${meetupCard(a, uid, true)}</div></details>` : ''}
+  </article>`;
+}
+
 function shareCard(a) {
-  return `<section class="card stack-md"><h2 class="activity-title">Tell your meetup story</h2>
-    <p class="hint">${escapeHtml(a.title)} · Optional. Everyone included must approve the text before it appears in Humans Out There. Exact locations are never included.</p>
-    <form data-share-form="${escapeHtml(a.id)}" class="stack-sm">
-      <label for="story-${escapeHtml(a.id)}">What did you do together?</label>
-      <textarea class="textarea" id="story-${escapeHtml(a.id)}" name="reflection" maxlength="1000" required
-        placeholder="Ken and I went to the gym. He showed me the equipment, then we had dinner. We're going again next week. Wanna join?!"></textarea>
-      <button type="submit" class="btn btn-primary">Share for Approval</button>
-      <button type="button" class="btn btn-outline" data-skip="${escapeHtml(a.id)}">Skip</button>
-    </form></section>`;
+  return `<details class="disclosure"><summary>Share an experience</summary>
+    <div class="stack-md disclosure-body">
+      <p class="hint compact-copy">Optional. Everyone included must approve before your post is public. Exact locations are never shared.</p>
+      <form data-share-form="${escapeHtml(a.id)}" class="stack-sm">
+        <label for="story-${escapeHtml(a.id)}">What did you do together?</label>
+        <textarea class="textarea" id="story-${escapeHtml(a.id)}" name="reflection" maxlength="1000" required placeholder="A good walk and a good conversation."></textarea>
+        <button type="submit" class="btn btn-primary">Send for approval</button>
+        <button type="button" class="btn btn-outline" data-skip="${escapeHtml(a.id)}">Skip</button>
+      </form>
+    </div></details>`;
 }
